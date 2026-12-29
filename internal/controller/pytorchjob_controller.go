@@ -24,11 +24,13 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
 
 	corev1 "k8s.io/api/core/v1"
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/record"
 	"k8s.io/utils/ptr"
 	"mvdan.cc/sh/v3/syntax"
@@ -38,6 +40,8 @@ import (
 
 	"github.com/go-logr/logr"
 	kubeflowv1 "github.com/kubeflow/training-operator/pkg/apis/kubeflow.org/v1"
+	awv1beta2 "github.com/project-codeflare/appwrapper/api/v1beta2"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 )
 
 type RecommenderRequest struct {
@@ -61,6 +65,7 @@ type PatchingInstructions struct {
 	// Recommender interfaces - exactly one will be set
 	ImmediateRecommender ImmediateRecommender
 	DeferredRecommender  DeferredRecommender
+	FairGPU              FairGPU
 }
 
 // PyTorchJobReconciler reconciles a PyTorchJob object
@@ -70,6 +75,8 @@ type PyTorchJobReconciler struct {
 	Scheme   *runtime.Scheme
 	Recorder record.EventRecorder
 }
+
+var JobIDs sync.Map = sync.Map{} // AppWrapper name -> job ID, to report deleted jobs
 
 // +kubebuilder:rbac:groups=kubeflow.codeflare.dev,resources=pytorchjobs,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=kubeflow.codeflare.dev,resources=pytorchjobs/status,verbs=get;update;patch
@@ -217,7 +224,7 @@ func (r *PatchingInstructions) PatchPytorchReplicaSpec(replica *kubeflowv1.Repli
 	return r.PatchContainerCommandLine(container)
 }
 
-func (r *PatchingInstructions) UpdatePyTorchJob(job *kubeflowv1.PyTorchJob, requestID string, log logr.Logger) (RecommenderRequest, []byte, error) {
+func (r *PatchingInstructions) UpdatePyTorchJob(client client.Client, req *ctrl.Request, aw *awv1beta2.AppWrapper, job *kubeflowv1.PyTorchJob, requestID string, log logr.Logger) (RecommenderRequest, []byte, error) {
 	if len(job.Spec.PyTorchReplicaSpecs) > 2 {
 		return RecommenderRequest{RequestID: requestID, Pending: false}, nil, fmt.Errorf("cannot have more than 2 PyTorchReplicaSpecs but it has %d", len(job.Spec.PyTorchReplicaSpecs))
 	}
@@ -244,6 +251,7 @@ func (r *PatchingInstructions) UpdatePyTorchJob(job *kubeflowv1.PyTorchJob, requ
 	if len(replicaErrors) > 0 {
 		return RecommenderRequest{RequestID: requestID, Pending: false}, nil, errors.Join(replicaErrors...)
 	}
+
 	minGPURecommenderInput, err := ExtractMinGPURecommenderInput(job, r.DefaultGPUModel, r.AutoconfModelVersion, log)
 
 	if err != nil {
@@ -278,6 +286,14 @@ func (r *PatchingInstructions) UpdatePyTorchJob(job *kubeflowv1.PyTorchJob, requ
 			newRequestID = requestID
 			isPending = (result == nil && err == nil)
 		}
+	} else if r.FairGPU != nil {
+		state, err := GetClusterState(ctx, client, aw, job)
+		log.Info("cluster state", "job", state.Job, "pending", len(state.Pending), "running", len(state.Running))
+		if err != nil {
+			log.Info("unable to get cluster state", "err", err)
+			return RecommenderRequest{RequestID: requestID, Pending: false}, nil, err
+		}
+		result, err = r.FairGPU.GetRecommendation(ctx, NewFairGPUInput(minGPURecommenderInput, &state))
 	} else {
 		return RecommenderRequest{RequestID: requestID, Pending: false}, nil, fmt.Errorf("no recommender configured")
 	}
@@ -383,16 +399,28 @@ func (r *PyTorchJobReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 
+	log.Info("Reconciling PyTorchJob")
+
+	aw := &awv1beta2.AppWrapper{}
+	if err := r.Client.Get(ctx, req.NamespacedName, aw); err != nil {
+		log.Error(err, "getting AppWrapper %s: %w", req.NamespacedName, err)
+		return ctrl.Result{}, err
+	}
+
+	done, err := r.handleJobCompletion(ctx, r.Client, req.NamespacedName, aw)
+	if err != nil || done {
+		log.Info("handle job completion returned done or error", "done", done, "err", err)
+		return ctrl.Result{}, err
+	}
+
 	if job.Labels[r.DoneLabelKey] == r.DoneLabelValue {
 		log.Info("PyTorchJob is already updated")
 		return ctrl.Result{}, nil
 	}
 
-	log.Info("Reconciling PyTorchJob")
-
 	original := job.DeepCopy()
 
-	rr, _, err := r.UpdatePyTorchJob(job, job.Labels[r.WaitingForAdoRequestIDLabel], log)
+	rr, _, err := r.UpdatePyTorchJob(r.Client, &req, aw, job, job.Labels[r.WaitingForAdoRequestIDLabel], log)
 
 	log.V(1).Info("Got back RecommenderRequest", "RecommenderRequest", rr)
 
@@ -530,4 +558,49 @@ func (r *PyTorchJobReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Named("pytorchjob").
 		For(&kubeflowv1.PyTorchJob{}).
 		Complete(r)
+}
+
+func (r *PatchingInstructions) handleJobCompletion(ctx context.Context, c client.Client, key types.NamespacedName, aw *awv1beta2.AppWrapper) (bool, error) {
+	log := ctrl.LoggerFrom(ctx).WithValues("appwrapper", key)
+
+	if err := c.Get(ctx, key, aw); err != nil {
+		if !apierrors.IsNotFound(err) {
+			return false, err
+		}
+		// Deleted. The run time is unknown, so it does not count in the average
+		id, ok := JobIDs.Load(key)
+		if !ok {
+			log.Info("AppWrapper deleted, nothing to report")
+			return true, nil
+		}
+		jobID := id.(string)
+		if err := r.FairGPU.JobFinished(ctx, jobID, nil); err != nil {
+			return false, err
+		}
+		JobIDs.Delete(key)
+		log.Info("AppWrapper deleted, reported to FairGPU", "jobID", jobID)
+		return true, nil
+	}
+
+	jobID := appWrapperJobID(aw)
+
+	switch aw.Status.Phase {
+	case awv1beta2.AppWrapperSucceeded, awv1beta2.AppWrapperFailed:
+		ran, err := JobExecTime(ctx, c, aw)
+		if err != nil {
+			return false, err
+		}
+		if err := r.FairGPU.JobFinished(ctx, jobID, ran); err != nil {
+			return false, err
+		}
+		// Already reported, so do not report it again when it is deleted
+		JobIDs.Delete(key)
+		log.Info("AppWrapper finished, reported to FairGPU", "jobID", jobID, "phase", aw.Status.Phase, "runTime", ran)
+		return true, nil
+	}
+
+	// Only track unfinished jobs
+	JobIDs.Store(key, jobID)
+	log.Info("AppWrapper not finished, tracking job", "jobID", jobID, "phase", aw.Status.Phase)
+	return false, nil
 }

@@ -51,6 +51,8 @@ type ResourceRequirements struct {
 	Replicas int
 	// CanRecommend indicates whether the recommendation engine was able to generate recommendations
 	CanRecommend bool
+
+	AdmissionPolicy string
 }
 
 type MinGPURecommenderInput struct {

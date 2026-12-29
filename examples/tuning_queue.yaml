@@ -1,0 +1,102 @@
+# Manifests:
+# 1. Namespace
+# 2. Kueue - Resource Flavor
+# 3. Kueue - Cluster Queue
+# 4. Kueue - Local Queue
+# 5. Kyverno - Validating Policy
+# 6. Storage - Persistent Volume Claims
+
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: tuning
+  # OpenShift only: uncomment to opt the namespace in
+  # labels:
+  #   kueue.openshift.io/managed: "true"
+---
+apiVersion: kueue.x-k8s.io/v1beta2
+kind: ResourceFlavor
+metadata:
+  name: a100-80gb
+spec:
+  nodeLabels:
+    nvidia.com/gpu.product: NVIDIA-A100-SXM4-80GB
+  tolerations:            # only relevant if GPU nodes carry this taint
+    - key: nvidia.com/gpu
+      operator: Exists
+      effect: NoSchedule
+---
+apiVersion: kueue.x-k8s.io/v1beta2
+kind: ClusterQueue
+metadata:
+  name: tuning-cluster-queue
+spec:
+  namespaceSelector:
+    matchLabels:
+      kubernetes.io/metadata.name: tuning
+  resourceGroups:
+    - coveredResources: ["cpu", "memory", "nvidia.com/gpu"]
+      flavors:
+        - name: a100-80gb
+          resources:
+            - name: cpu
+              nominalQuota: "64"
+            - name: memory
+              nominalQuota: 800Gi
+            - name: nvidia.com/gpu
+              nominalQuota: "8"
+---
+apiVersion: kueue.x-k8s.io/v1beta2
+kind: LocalQueue
+metadata:
+  name: default-queue
+  namespace: tuning
+spec:
+  clusterQueue: tuning-cluster-queue
+---
+# Needs a Kyverno version that serves policies.kyverno.io/v1
+# Skip this document if cluster already has an equivalent policy
+apiVersion: policies.kyverno.io/v1
+kind: ValidatingPolicy
+metadata:
+  name: require-kueue-queue-name
+spec:
+  validationActions: [Deny]
+  evaluation:
+    background:
+      enabled: false
+  matchConstraints:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: tuning
+    resourceRules:
+      - apiGroups: ["workload.codeflare.dev"]
+        apiVersions: ["v1beta2"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["appwrappers"]
+  validations:
+    - expression: "object.metadata.?labels['kueue.x-k8s.io/queue-name'].orValue('') != ''"
+      message: "AppWrappers need the label kueue.x-k8s.io/queue-name."
+---
+# Used by appwrapper_lora.yaml
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: fms-tuning-data
+  namespace: tuning
+spec:
+  accessModes: ["ReadWriteOnce"]
+  resources:
+    requests:
+      storage: 10Gi
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: fms-tuning-checkpoints
+  namespace: tuning
+spec:
+  accessModes: ["ReadWriteOnce"]
+  resources:
+    requests:
+      storage: 10Gi

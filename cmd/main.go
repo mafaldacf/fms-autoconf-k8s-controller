@@ -20,8 +20,10 @@ import (
 	"crypto/tls"
 	"flag"
 	"fmt"
+	"net/http"
 	"os"
 	"strings"
+	"time"
 
 	// Import all Kubernetes client auth plugins (e.g. Azure, GCP, OIDC, etc.)
 	// to ensure that exec-entrypoint and run can make use of them.
@@ -39,6 +41,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/metrics/filters"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 	"sigs.k8s.io/controller-runtime/pkg/webhook"
+	kueue "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 
 	kubeflowv1 "github.com/kubeflow/training-operator/pkg/apis/kubeflow.org/v1"
 	awv1beta2 "github.com/project-codeflare/appwrapper/api/v1beta2"
@@ -56,6 +59,7 @@ func init() {
 	utilruntime.Must(clientgoscheme.AddToScheme(scheme))
 	utilruntime.Must(awv1beta2.AddToScheme(scheme))
 	utilruntime.Must(kubeflowv1.AddToScheme(scheme))
+	utilruntime.Must(kueue.AddToScheme(scheme))
 	// +kubebuilder:scaffold:scheme
 }
 
@@ -72,7 +76,8 @@ func main() {
 	var secureMetrics bool
 	var enableHTTP2 bool
 	var enableAppWrapper, enablePyTorchJob bool
-	var pathWrapperScript, urlAdo, waitingForAdoRequestIDLabel string
+	var pathWrapperScript, urlAdo, urlFairGPU, fairGPUPolicy, waitingForAdoRequestIDLabel string
+	var enableFairGPU, fairGPUResizeNodes bool
 	var patchCPURequest bool
 	var unsuspendDerivedJobs bool
 	var defaultGPUModel string
@@ -116,6 +121,10 @@ func main() {
 	flag.StringVar(&pathWrapperScript, "path-wrapper-script", "",
 		"Path to the python wrapper script for running the models locally. Mutually exclusive with --url-ado. Must set exactly one")
 	flag.StringVar(&urlAdo, "url-ado", "", "The URL to the ado REST API serving the models. Mutually exclusive with --path-wrapper-script. Must set exactly one")
+	flag.StringVar(&urlFairGPU, "url-fairgpu", "http://127.0.0.1:8766", "The URL to the FairGPU REST API. Mutually exclusive with --path-wrapper-script. Must set exactly one")
+	flag.BoolVar(&enableFairGPU, "enable-fairgpu", false, "Enable FairGPU")
+	flag.StringVar(&fairGPUPolicy, "fairgpu-policy", "jain-fair-oom-resize", "FairGPU Policy")
+	flag.BoolVar(&fairGPUResizeNodes, "fairgpu-resize-nodes", true, "FairGPU resize nodes")
 	flag.StringVar(&waitingForAdoRequestIDLabel, "waiting-for-ado-request-id-label", "waiting-for-ado-request-id", "The label to check if the job is waiting for an ADO request ID")
 	flag.StringVar(&defaultGPUModel, "default-gpu-model", "", "The default GPU model to use if not specified in the job")
 	flag.StringVar(&defaultAutoconfModelVersion, "default-autoconf-model-version", "3.1.0", "The default autoconf model version to use")
@@ -158,7 +167,7 @@ func main() {
 		TLSOpts: webhookTLSOpts,
 	}
 
-	if (len(urlAdo) > 0) == (len(pathWrapperScript) > 0) {
+	if (len(urlAdo) > 0) && (len(pathWrapperScript) > 0) {
 		setupLog.Error(fmt.Errorf(
 			"--path-wrapper-script and --url-ado are mutually exclusive and there must be exactly one set"),
 			"Invalid args",
@@ -275,8 +284,17 @@ func main() {
 	// Instantiate the appropriate recommender based on configuration
 	var immediateRecommender controller.ImmediateRecommender
 	var deferredRecommender controller.DeferredRecommender
+	var fairGPU controller.FairGPU
 
-	if pathWrapperScript != "" {
+	if enableFairGPU == true && urlFairGPU != "" {
+		fairGPU = &controller.FairGPUClient{
+			URL:         urlFairGPU,
+			HTTP:        &http.Client{Timeout: 150 * time.Second},
+			Policy:      fairGPUPolicy,
+			ResizeNodes: fairGPUResizeNodes,
+		}
+		setupLog.Info("Using FairGPU", "url", urlFairGPU)
+	} else if pathWrapperScript != "" {
 		immediateRecommender = controller.NewPythonScriptRecommender(pathWrapperScript)
 		setupLog.Info("Using ImmediateRecommender with Python script", "path", pathWrapperScript)
 	} else if urlAdo != "" {
@@ -296,6 +314,7 @@ func main() {
 		RecommendationAnnotationKey: recommendationAnnotationKey,
 		ImmediateRecommender:        immediateRecommender,
 		DeferredRecommender:         deferredRecommender,
+		FairGPU:                     fairGPU,
 	}
 
 	if enableAppWrapper {

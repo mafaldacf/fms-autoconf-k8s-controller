@@ -44,7 +44,7 @@ type AppWrapperReconciler struct {
 }
 
 // Updates the AppWrapper if it wraps exactly 1 PytorchJob object
-func (r *AppWrapperReconciler) UpdateAppWrapper(aw *awv1beta2.AppWrapper, log logr.Logger) (RecommenderRequest, error) {
+func (r *AppWrapperReconciler) UpdateAppWrapper(req *ctrl.Request, aw *awv1beta2.AppWrapper, log logr.Logger) (RecommenderRequest, error) {
 	// VV: Only support up to 1 wrapped PyTorchJob objects.
 	// This is for simplicity so that there is at most 1 RequestID associated with each AppWrapper object
 	pytorchJobObjects := 0
@@ -86,7 +86,7 @@ func (r *AppWrapperReconciler) UpdateAppWrapper(aw *awv1beta2.AppWrapper, log lo
 		return RecommenderRequest{Pending: false}, fmt.Errorf("expected exactly 1 PyTorchJob object but found %d", pytorchJobObjects)
 	}
 
-	rr, raw, err := r.UpdatePyTorchJob(&job, aw.Labels[r.WaitingForAdoRequestIDLabel], log)
+	rr, raw, err := r.UpdatePyTorchJob(r.Client, req, aw, &job, aw.Labels[r.WaitingForAdoRequestIDLabel], log)
 
 	if err != nil {
 		log.Error(err, "Cannot update PyTorchJob component", "index", ptjIdx)
@@ -124,6 +124,12 @@ func (r *AppWrapperReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 
+	done, err := r.handleJobCompletion(ctx, r.Client, req.NamespacedName, job)
+	if err != nil || done {
+		log.Info("handle job completion returned done or error", "done", done, "err", err)
+		return ctrl.Result{}, nil
+	}
+
 	if job.Labels[r.DoneLabelKey] == r.DoneLabelValue {
 		log.Info("AppWrapper is already updated")
 		return ctrl.Result{}, nil
@@ -133,7 +139,7 @@ func (r *AppWrapperReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 
 	original := job.DeepCopy()
 
-	rr, err := r.UpdateAppWrapper(job, log)
+	rr, err := r.UpdateAppWrapper(&req, job, log)
 
 	if err != nil {
 		return ctrl.Result{}, err

@@ -2,3 +2,9 @@ dep-crds/*
 bin/*
 .idea/*
 cover.out
+.DS_Store
+__pycache__/
+config/rbac
+docs/
+.venv
+.env

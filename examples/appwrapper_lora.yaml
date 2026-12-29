@@ -5,6 +5,8 @@ apiVersion: workload.codeflare.dev/v1beta2
 kind: AppWrapper
 metadata:
   name: autoconf-lora-granite-3-8b
+  # CHANGED: to match controller
+  namespace: tuning
   annotations:
     # This annotation gates Kueue admission until the controller removes it
     kueue.x-k8s.io/admission-gated-by: "autoconf.ibm.com/autoconf-plugin"
@@ -27,8 +29,9 @@ spec:
               restartPolicy: Never
               template:
                 spec:
-                  serviceAccountName: gdr
-                  priorityClassName: default-priority
+                  # CHANGED: not available in current cluster
+                  # serviceAccountName: gdr
+                  # priorityClassName: default-priority
                   volumes:
                     - name: hf-models-pvc
                       persistentVolumeClaim:
